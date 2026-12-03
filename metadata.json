@@ -1,0 +1,6 @@
+{
+  "name": "VidyaGeo Studio",
+  "description": "Multilingual NCERT textbook AI tutor with Gemini Live voice mentoring, randomized mock tests, and an interactive GIS, Remote Sensing & GeoAI learning lab.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
