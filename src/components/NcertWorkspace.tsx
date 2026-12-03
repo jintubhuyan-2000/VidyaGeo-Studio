@@ -190,6 +190,7 @@ export function NcertWorkspace({
     if (!activeBook || !activeChapterMeta) return;
     setIsLoadingChapter(true);
     setChapterError(null);
+    const defaultPdfUrl = `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`;
 
     try {
       const params = new URLSearchParams({
@@ -198,23 +199,28 @@ export function NcertWorkspace({
         title: activeChapterMeta.title,
       });
       const res = await fetch(`/api/ncert/chapter?${params.toString()}`);
-      const data = (await res.json()) as {
+      const rawBody = await res.text();
+      let data: {
         ok?: boolean;
         error?: string;
         pdfUrl?: string;
         pageCount?: number;
         paragraphs?: string[];
         rawText?: string;
-      };
+      } | null = null;
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        data = null;
+      }
 
-      if (!res.ok || !data.ok || !data.paragraphs) {
+      if (!res.ok || !data || !data.ok || !data.paragraphs) {
+        const snippet = rawBody.replace(/<[^>]+>/g, " ").trim().slice(0, 120);
         setChapterError({
           message:
-            data.error ||
-            "Could not reach ncert.nic.in directly from this server.",
-          pdfUrl:
-            data.pdfUrl ||
-            `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+            data?.error ||
+            `Server returned HTTP ${res.status} while loading the chapter${snippet ? ` (${snippet})` : ""}.`,
+          pdfUrl: data?.pdfUrl || defaultPdfUrl,
         });
         return;
       }
@@ -226,9 +232,7 @@ export function NcertWorkspace({
         subject: activeBook.subject,
         chapterNumber: activeChapterMeta.number,
         chapterTitle: activeChapterMeta.title,
-        pdfUrl:
-          data.pdfUrl ||
-          `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+        pdfUrl: data.pdfUrl || defaultPdfUrl,
         pageCount: data.pageCount || 1,
         paragraphs: data.paragraphs,
         rawText: data.rawText || data.paragraphs.join("\n\n"),
@@ -238,7 +242,7 @@ export function NcertWorkspace({
     } catch {
       setChapterError({
         message: "Network error while requesting the NCERT chapter PDF.",
-        pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+        pdfUrl: defaultPdfUrl,
       });
     } finally {
       setIsLoadingChapter(false);
@@ -250,33 +254,42 @@ export function NcertWorkspace({
     if (!file) return;
     setIsLoadingChapter(true);
     setChapterError(null);
+    const defaultPdfUrl = `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`;
 
     try {
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("Failed to read file."));
-        reader.readAsDataURL(file);
-      });
-
+      const arrayBuffer = await file.arrayBuffer();
       const res = await fetch("/api/ncert/upload-pdf", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ base64, fileName: file.name }),
+        headers: {
+          "Content-Type": "application/pdf",
+          "X-File-Name": encodeURIComponent(file.name),
+        },
+        body: arrayBuffer,
       });
-      const data = (await res.json()) as {
+      const rawBody = await res.text();
+      let data: {
         ok?: boolean;
         error?: string;
         chapterTitle?: string;
         pageCount?: number;
         paragraphs?: string[];
         rawText?: string;
-      };
+      } | null = null;
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        data = null;
+      }
 
-      if (!res.ok || !data.ok || !data.paragraphs) {
+      if (!res.ok || !data || !data.ok || !data.paragraphs) {
+        const snippet = rawBody.replace(/<[^>]+>/g, " ").trim().slice(0, 120);
+        const fallbackMsg =
+          res.status === 413
+            ? "This PDF exceeds the 4.5 MB serverless upload limit. Please use a smaller chapter PDF or Paste Chapter Text."
+            : `Could not extract text from uploaded PDF (HTTP ${res.status})${snippet ? `: ${snippet}` : "."}`;
         setChapterError({
-          message: data.error || "Could not extract text from uploaded PDF.",
-          pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+          message: data?.error || fallbackMsg,
+          pdfUrl: defaultPdfUrl,
         });
         return;
       }
@@ -288,7 +301,7 @@ export function NcertWorkspace({
         subject: activeBook.subject,
         chapterNumber: activeChapterMeta.number,
         chapterTitle: data.chapterTitle || activeChapterMeta.title,
-        pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+        pdfUrl: defaultPdfUrl,
         pageCount: data.pageCount || 1,
         paragraphs: data.paragraphs,
         rawText: data.rawText || data.paragraphs.join("\n\n"),
@@ -299,7 +312,7 @@ export function NcertWorkspace({
       setChapterError({
         message:
           err instanceof Error ? err.message : "Failed to upload chapter PDF.",
-        pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+        pdfUrl: defaultPdfUrl,
       });
     } finally {
       setIsLoadingChapter(false);
@@ -312,6 +325,7 @@ export function NcertWorkspace({
     if (pastedInput.trim().length < 20) return;
     setIsLoadingChapter(true);
     setChapterError(null);
+    const defaultPdfUrl = `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`;
 
     try {
       const res = await fetch("/api/ncert/segment-text", {
@@ -322,16 +336,26 @@ export function NcertWorkspace({
           title: activeChapterMeta?.title || "Custom Chapter Text",
         }),
       });
-      const data = (await res.json()) as {
+      const rawBody = await res.text();
+      let data: {
         ok?: boolean;
         error?: string;
         paragraphs?: string[];
         rawText?: string;
-      };
-      if (!res.ok || !data.ok || !data.paragraphs) {
+      } | null = null;
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok || !data || !data.ok || !data.paragraphs) {
+        const snippet = rawBody.replace(/<[^>]+>/g, " ").trim().slice(0, 120);
         setChapterError({
-          message: data.error || "Could not process pasted text.",
-          pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+          message:
+            data?.error ||
+            `Could not process pasted text (HTTP ${res.status})${snippet ? `: ${snippet}` : "."}`,
+          pdfUrl: defaultPdfUrl,
         });
         return;
       }
@@ -343,7 +367,7 @@ export function NcertWorkspace({
         subject: activeBook.subject,
         chapterNumber: activeChapterMeta.number,
         chapterTitle: activeChapterMeta.title,
-        pdfUrl: `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta.number}.pdf`,
+        pdfUrl: defaultPdfUrl,
         pageCount: 1,
         paragraphs: data.paragraphs,
         rawText: data.rawText || data.paragraphs.join("\n\n"),
@@ -352,6 +376,11 @@ export function NcertWorkspace({
       onActiveLineIndexChange(0);
       setShowPasteModal(false);
       setPastedInput("");
+    } catch {
+      setChapterError({
+        message: "Network error while processing pasted chapter text.",
+        pdfUrl: defaultPdfUrl,
+      });
     } finally {
       setIsLoadingChapter(false);
     }
