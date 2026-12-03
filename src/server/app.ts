@@ -4,8 +4,10 @@ import {
   formatGeminiError,
   getAi,
   getOrCreateChapterCache,
+  getTtsAi,
   invalidateChapterCache,
   TEXT_MODEL,
+  TTS_MODEL,
   withGeminiRetry,
 } from "./gemini.ts";
 import {
@@ -582,6 +584,305 @@ export function createApiRouter(): express.Router {
         answer: (textChunks.join("\n\n") || response.text || "").trim(),
         executedBlocks,
         sources,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  const ALLOWED_TTS_VOICES = new Set([
+    "Zephyr",
+    "Puck",
+    "Charon",
+    "Kore",
+    "Fenrir",
+  ]);
+
+  router.post("/ncert/speak", async (req, res) => {
+    try {
+      const { text, language, voiceName } = (req.body || {}) as {
+        text?: string;
+        language?: string;
+        voiceName?: string;
+      };
+
+      if (!text || typeof text !== "string" || !text.trim()) {
+        res.status(400).json({ error: "Missing text to narrate." });
+        return;
+      }
+
+      const targetLang = (language || "English").trim().slice(0, 40);
+      const selectedVoice =
+        voiceName && ALLOWED_TTS_VOICES.has(voiceName) ? voiceName : "Zephyr";
+
+      const speakable = text
+        .replace(/```[\s\S]*?```/g, " ")
+        .replace(/\\text\{([^}]+)\}/g, "$1")
+        .replace(/\\rightarrow|\\to/g, " gives ")
+        .replace(/\\times/g, " times ")
+        .replace(/[$#*`_~>]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 2200);
+
+      if (!speakable) {
+        res.status(400).json({ error: "Text is empty after formatting." });
+        return;
+      }
+
+      const ttsAi = getTtsAi();
+      const response = await withGeminiRetry(() =>
+        ttsAi.models.generateContent({
+          model: TTS_MODEL,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: speakable,
+                  speechMetadata: {
+                    style: `Warm, clear NCERT school teacher narrating naturally in ${targetLang}`,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: selectedVoice },
+              },
+            },
+          },
+        })
+      );
+
+      const audioBase64 =
+        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!audioBase64) {
+        res
+          .status(502)
+          .json({ error: "Gemini TTS did not return audio data. Please retry." });
+        return;
+      }
+
+      res.json({
+        audioBase64,
+        mimeType: "audio/wav",
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  router.post("/ncert/study-kit", async (req, res) => {
+    try {
+      const { mode, bookTitle, chapterTitle, chapterText, language } = (req.body ||
+        {}) as {
+        mode?: "flashcards" | "notes";
+        bookTitle?: string;
+        chapterTitle?: string;
+        chapterText?: string;
+        language?: string;
+      };
+
+      const targetLang = (language || "English").trim().slice(0, 40);
+      const safeBook = (bookTitle || "NCERT Textbook").trim().slice(0, 120);
+      const safeChapter = (chapterTitle || "NCERT Chapter").trim().slice(0, 120);
+      const excerpt =
+        typeof chapterText === "string" && chapterText.trim().length > 40
+          ? `Chapter Reference Content:\n${chapterText.slice(0, 45000)}`
+          : `Use standard NCERT curriculum knowledge for ${safeBook} — ${safeChapter}.`;
+
+      const ai = getAi();
+
+      if (mode === "notes") {
+        const response = await withGeminiRetry(() =>
+          ai.models.generateContent({
+            model: TEXT_MODEL,
+            contents: [
+              `Create a crisp, high-yield NCERT exam revision cheat sheet in ${targetLang} for "${safeBook} — ${safeChapter}".`,
+              `Use clean LaTeX ($...$) for any chemical equations or math formulas.`,
+              excerpt,
+            ].join("\n\n"),
+            config: {
+              systemInstruction:
+                "You are an expert NCERT curriculum educator creating concise, exam-ready one-page revision sheets.",
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                  keyEquations: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        label: { type: Type.STRING },
+                        expression: { type: Type.STRING },
+                        meaning: { type: Type.STRING },
+                      },
+                      required: ["label", "expression", "meaning"],
+                    },
+                  },
+                  examTraps: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  quickPoints: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                },
+                required: [
+                  "title",
+                  "summary",
+                  "keyEquations",
+                  "examTraps",
+                  "quickPoints",
+                ],
+              },
+            },
+          })
+        );
+
+        const parsed = JSON.parse((response.text ?? "{}").trim());
+        res.json({ ok: true, mode: "notes", data: parsed });
+        return;
+      }
+
+      const response = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model: TEXT_MODEL,
+          contents: [
+            `Generate 8 active-recall study flashcards in ${targetLang} for "${safeBook} — ${safeChapter}".`,
+            `Cover core definitions, formulas/equations (in clean LaTeX $...$), everyday observations, and high-frequency board exam concepts.`,
+            excerpt,
+          ].join("\n\n"),
+          config: {
+            systemInstruction:
+              "You are an expert NCERT study coach creating concise, high-retention active-recall flashcards.",
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                cards: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      front: { type: Type.STRING },
+                      back: { type: Type.STRING },
+                      tag: { type: Type.STRING },
+                      difficulty: { type: Type.STRING },
+                    },
+                    required: ["id", "front", "back", "tag", "difficulty"],
+                  },
+                },
+              },
+              required: ["title", "cards"],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text ?? "{}").trim());
+      res.json({ ok: true, mode: "flashcards", data: parsed });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  const ALLOWED_IMAGE_MIME = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+  ]);
+
+  router.post("/ncert/solve-image", async (req, res) => {
+    try {
+      const {
+        imageBase64,
+        mimeType,
+        question,
+        bookTitle,
+        chapterTitle,
+        language,
+      } = (req.body || {}) as {
+        imageBase64?: string;
+        mimeType?: string;
+        question?: string;
+        bookTitle?: string;
+        chapterTitle?: string;
+        language?: string;
+      };
+
+      if (!imageBase64 || typeof imageBase64 !== "string") {
+        res.status(400).json({ error: "Missing image data." });
+        return;
+      }
+
+      const safeMime =
+        typeof mimeType === "string" && ALLOWED_IMAGE_MIME.has(mimeType)
+          ? mimeType
+          : "image/jpeg";
+      const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
+      const decodedBytes = Buffer.from(cleanBase64, "base64").byteLength;
+      if (decodedBytes === 0 || decodedBytes > 8 * 1024 * 1024) {
+        res.status(400).json({
+          error: "Image must be non-empty and under 8 MB.",
+        });
+        return;
+      }
+
+      const targetLang = (language || "English").trim().slice(0, 40);
+      const userPrompt =
+        question && question.trim()
+          ? question.trim()
+          : "Read this textbook question, equation, or diagram carefully and explain or solve it step-by-step according to the NCERT curriculum.";
+
+      const ai = getAi();
+      const response = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model: TEXT_MODEL,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: safeMime,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: [
+                  `Context: ${bookTitle || "NCERT Textbook"} — ${chapterTitle || "Chapter"}.`,
+                  `Respond in ${targetLang} using clean Markdown and LaTeX ($...$) for formulas and chemical equations.`,
+                  `Student Request: ${userPrompt}`,
+                ].join("\n"),
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              "You are an NCERT Smart Tutor analyzing a student's uploaded textbook photo, diagram, or handwritten question. Transcribe the visible problem briefly, then provide a clear step-by-step NCERT-aligned solution and final answer.",
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        })
+      );
+
+      res.json({
+        answer: (
+          response.text || "I could not analyze that image. Please try a clearer photo."
+        ).trim(),
       });
     } catch (err) {
       const { status, message } = formatGeminiError(err);

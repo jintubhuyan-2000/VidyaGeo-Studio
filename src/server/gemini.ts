@@ -2,17 +2,37 @@ import { GoogleGenAI } from "@google/genai";
 
 export const TEXT_MODEL = "gemini-4-hydrogen";
 export const LIVE_MODEL = "gemini-3.8-live";
+export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 
 let cachedClient: GoogleGenAI | null = null;
+let cachedTtsClient: GoogleGenAI | null = null;
+let cachedKeyFingerprint = "";
 
-export function getAi(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+export function getGeminiApiKey(): string {
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    ""
+  ).trim();
+
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    if (process.env.VERCEL === "1") {
+      throw new Error(
+        "GEMINI_API_KEY is not configured in Vercel. Add GEMINI_API_KEY under Vercel Dashboard > Project Settings > Environment Variables (Production & Preview), then redeploy."
+      );
+    }
     throw new Error(
       "GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets."
     );
   }
-  if (!cachedClient) {
+  return apiKey;
+}
+
+export function getAi(): GoogleGenAI {
+  const apiKey = getGeminiApiKey();
+  if (!cachedClient || cachedKeyFingerprint !== apiKey) {
+    cachedKeyFingerprint = apiKey;
     cachedClient = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -21,8 +41,26 @@ export function getAi(): GoogleGenAI {
         },
       },
     });
+    cachedTtsClient = null;
   }
   return cachedClient;
+}
+
+export function getTtsAi(): GoogleGenAI {
+  const apiKey = getGeminiApiKey();
+  if (!cachedTtsClient || cachedKeyFingerprint !== apiKey) {
+    cachedKeyFingerprint = apiKey;
+    cachedTtsClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedTtsClient;
 }
 
 interface CacheEntry {
@@ -146,14 +184,18 @@ export function formatGeminiError(err: unknown): {
     return {
       status: 403,
       message:
-        "Gemini API permission denied. Please verify your API key in Settings > Secrets.",
+        process.env.VERCEL === "1"
+          ? "Gemini API permission denied. Please check GEMINI_API_KEY in Vercel Environment Variables."
+          : "Gemini API permission denied. Please verify your API key in Settings > Secrets.",
     };
   }
   if (lower.includes("api_key_invalid") || lower.includes("api key not valid")) {
     return {
       status: 400,
       message:
-        "Invalid Gemini API key. Please check your key in Settings > Secrets.",
+        process.env.VERCEL === "1"
+          ? "Invalid Gemini API key. Please check GEMINI_API_KEY in Vercel Environment Variables and redeploy."
+          : "Invalid Gemini API key. Please check your key in Settings > Secrets.",
     };
   }
   if (lower.includes("resource_exhausted") || lower.includes("429")) {

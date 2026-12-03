@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
+  Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ExternalLink,
   FileText,
   Highlighter,
@@ -12,10 +15,13 @@ import {
   MicOff,
   Moon,
   Send,
+  Sparkles,
+  Square,
   Sun,
   Upload,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import {
   LIVE_VOICES,
@@ -27,6 +33,7 @@ import type {
   VoiceStatus,
   VoiceTranscriptEntry,
 } from "../hooks/useGeminiLive";
+import { AiStudyKit } from "./AiStudyKit";
 import { FormattedProse } from "./FormattedProse";
 
 export interface LoadedChapter {
@@ -48,6 +55,7 @@ interface ChatMessage {
   role: "user" | "model";
   text: string;
   usedCache?: boolean;
+  imageDataUrl?: string;
 }
 
 interface NcertWorkspaceProps {
@@ -59,8 +67,8 @@ interface NcertWorkspaceProps {
   onChapterLoaded: (chapter: LoadedChapter) => void;
   activeLineIndex: number;
   onActiveLineIndexChange: (index: number) => void;
-  rightTab: "qa" | "exercise" | "voice";
-  onRightTabChange: (tab: "qa" | "exercise" | "voice") => void;
+  rightTab: "qa" | "exercise" | "study_kit" | "voice";
+  onRightTabChange: (tab: "qa" | "exercise" | "study_kit" | "voice") => void;
   selectedVoice: string;
   onSelectedVoiceChange: (voiceName: string) => void;
   onNavigateToQuiz: () => void;
@@ -174,17 +182,147 @@ export function NcertWorkspace({
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pastedInput, setPastedInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const [mobilePane, setMobilePane] = useState<"reader" | "tutor">("reader");
+  const [showMobileControls, setShowMobileControls] = useState(true);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [questionInput, setQuestionInput] = useState("");
+  const [attachedImage, setAttachedImage] = useState<{
+    dataUrl: string;
+    mimeType: string;
+    name: string;
+  } | null>(null);
   const [isAskingAi, setIsAskingAi] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [ttsLoadingId, setTtsLoadingId] = useState<string | null>(null);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [lineByLineVoice, setLineByLineVoice] = useState(true);
   const [voiceTextDoubt, setVoiceTextDoubt] = useState("");
 
   const currentParagraph =
     loadedChapter?.paragraphs[activeLineIndex] || "";
+
+  useEffect(() => {
+    return () => {
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (voice.status === "connecting" || voice.status === "live") {
+      setMobilePane("tutor");
+    }
+  }, [voice.status]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [messages, isAskingAi]);
+
+  const stopTtsPlayback = () => {
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current.currentTime = 0;
+      ttsAudioRef.current = null;
+    }
+    setSpeakingId(null);
+    setTtsLoadingId(null);
+  };
+
+  const handleSpeakText = async (id: string, textToRead: string) => {
+    if (!textToRead.trim()) return;
+    if (speakingId === id || ttsLoadingId === id) {
+      stopTtsPlayback();
+      return;
+    }
+
+    stopTtsPlayback();
+    setTtsError(null);
+    setTtsLoadingId(id);
+
+    try {
+      const res = await fetch("/api/ncert/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: textToRead,
+          language,
+          voiceName: selectedVoice,
+        }),
+      });
+      const raw = await res.text();
+      let data: { audioBase64?: string; mimeType?: string; error?: string } | null =
+        null;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok || !data?.audioBase64) {
+        setTtsError(
+          data?.error || `Could not generate AI audio (HTTP ${res.status}).`
+        );
+        setTtsLoadingId(null);
+        return;
+      }
+
+      const audio = new Audio(
+        `data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`
+      );
+      audio.playbackRate = voice.playbackRate || 1;
+      audio.onended = () => {
+        setSpeakingId(null);
+        ttsAudioRef.current = null;
+      };
+      audio.onerror = () => {
+        setSpeakingId(null);
+        setTtsError("Audio playback failed on this device.");
+        ttsAudioRef.current = null;
+      };
+      ttsAudioRef.current = audio;
+      setTtsLoadingId(null);
+      setSpeakingId(id);
+      await audio.play();
+    } catch {
+      setTtsLoadingId(null);
+      setSpeakingId(null);
+      setTtsError("Network error while generating AI read-aloud audio.");
+    }
+  };
+
+  const handleAttachPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      setAskError("Please choose a PNG, JPG, or WebP photo.");
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setAskError("Please choose an image under 4 MB.");
+      return;
+    }
+    setAskError(null);
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Could not read image."));
+      reader.readAsDataURL(file);
+    });
+    setAttachedImage({ dataUrl, mimeType: file.type, name: file.name });
+    if (imageInputRef.current) imageInputRef.current.value = "";
+  };
 
   const handleLoadNcertChapter = async () => {
     if (!activeBook || !activeChapterMeta) return;
@@ -239,6 +377,7 @@ export function NcertWorkspace({
         source: "ncert_pdf",
       });
       onActiveLineIndexChange(0);
+      setShowMobileControls(false);
     } catch {
       setChapterError({
         message: "Network error while requesting the NCERT chapter PDF.",
@@ -308,6 +447,7 @@ export function NcertWorkspace({
         source: "uploaded_pdf",
       });
       onActiveLineIndexChange(0);
+      setShowMobileControls(false);
     } catch (err) {
       setChapterError({
         message:
@@ -376,6 +516,7 @@ export function NcertWorkspace({
       onActiveLineIndexChange(0);
       setShowPasteModal(false);
       setPastedInput("");
+      setShowMobileControls(false);
     } catch {
       setChapterError({
         message: "Network error while processing pasted chapter text.",
@@ -391,7 +532,8 @@ export function NcertWorkspace({
     overrideMode?: "explain" | "exercise" | "line_explain"
   ) => {
     const cleanPrompt = promptText.trim();
-    if (!cleanPrompt || isAskingAi) return;
+    const pendingImg = attachedImage;
+    if ((!cleanPrompt && !pendingImg) || isAskingAi) return;
 
     const mode =
       overrideMode || (rightTab === "exercise" ? "exercise" : "explain");
@@ -399,34 +541,56 @@ export function NcertWorkspace({
     const userMsg: ChatMessage = {
       id: `${Date.now()}-u`,
       role: "user",
-      text: cleanPrompt,
+      text:
+        cleanPrompt ||
+        "Solve or explain this textbook photo / handwritten question step by step.",
+      imageDataUrl: pendingImg?.dataUrl,
     };
     setMessages((prev) => [...prev, userMsg]);
     setQuestionInput("");
+    setAttachedImage(null);
     setAskError(null);
     setIsAskingAi(true);
+    setMobilePane("tutor");
 
     try {
-      const res = await fetch("/api/ncert/ask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          question: cleanPrompt,
-          mode,
-          language,
-          bookTitle: loadedChapter
-            ? `Class ${loadedChapter.classNum} ${loadedChapter.bookTitle}`
-            : `Class ${selectedClass} ${activeBook.title}`,
-          chapterTitle:
-            loadedChapter?.chapterTitle || activeChapterMeta?.title || "",
-          chapterText: loadedChapter?.rawText || "",
-          highlightedParagraph: currentParagraph,
-          history: messages.slice(-6).map((m) => ({
-            role: m.role,
-            text: m.text,
-          })),
-        }),
-      });
+      const bookLabel = loadedChapter
+        ? `Class ${loadedChapter.classNum} ${loadedChapter.bookTitle}`
+        : `Class ${selectedClass} ${activeBook.title}`;
+      const chLabel =
+        loadedChapter?.chapterTitle || activeChapterMeta?.title || "";
+
+      const res = pendingImg
+        ? await fetch("/api/ncert/solve-image", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              imageBase64: pendingImg.dataUrl,
+              mimeType: pendingImg.mimeType,
+              question: cleanPrompt,
+              language,
+              bookTitle: bookLabel,
+              chapterTitle: chLabel,
+            }),
+          })
+        : await fetch("/api/ncert/ask", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              question: cleanPrompt,
+              mode,
+              language,
+              bookTitle: bookLabel,
+              chapterTitle: chLabel,
+              chapterText: loadedChapter?.rawText || "",
+              highlightedParagraph: currentParagraph,
+              history: messages.slice(-6).map((m) => ({
+                role: m.role,
+                text: m.text,
+              })),
+            }),
+          });
+
       const rawText = await res.text();
       let data: {
         answer?: string;
@@ -481,6 +645,7 @@ export function NcertWorkspace({
 
   const handleStartVoice = async () => {
     onRightTabChange("voice");
+    setMobilePane("tutor");
     await voice.startSession({
       workspace: "ncert",
       language,
@@ -498,13 +663,44 @@ export function NcertWorkspace({
   const officialPdfHref = `https://ncert.nic.in/textbook/pdf/${activeBook.code}${activeChapterMeta?.number || "01"}.pdf`;
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-[1440px] px-3 py-4 sm:px-6 sm:py-6 lg:px-8">
       {/* Workspace Selection & Utility Bar */}
       <section
         aria-label="Textbook selector and language settings"
-        className="mb-6 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+        className="mb-4 rounded-xl border border-slate-200 bg-white p-3.5 sm:mb-6 sm:p-4 dark:border-slate-800 dark:bg-slate-900"
       >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
+        {/* Mobile Compact Bar when Chapter Selector is collapsed */}
+        <div className="flex items-center justify-between gap-2 lg:hidden">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Class {loadedChapter?.classNum ?? selectedClass} ·{" "}
+              {loadedChapter?.subject ?? activeBook.subject}
+            </p>
+            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+              {loadedChapter?.chapterTitle || activeChapterMeta?.title} ·{" "}
+              {language}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowMobileControls((v) => !v)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <span>{showMobileControls ? "Hide Books" : "Change Chapter"}</span>
+            {showMobileControls ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
+        <div
+          className={`${
+            showMobileControls ? "mt-3 block" : "hidden"
+          } lg:mt-0 lg:block`}
+        >
+        <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-12">
           <div className="lg:col-span-1">
             <label
               htmlFor="ncert-class"
@@ -734,17 +930,54 @@ export function NcertWorkspace({
             </div>
           </form>
         ) : null}
+        </div>
       </section>
 
-      {/* Main Split-Screen Layout */}
-      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-12">
+      {/* Sticky Mobile Pane Switcher — switch instantly between Reader and Ask AI without scrolling */}
+      <div className="sticky top-[99px] z-20 mb-3 grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xs backdrop-blur-sm lg:hidden dark:border-slate-800 dark:bg-slate-900/95">
+        <button
+          type="button"
+          onClick={() => setMobilePane("reader")}
+          className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+            mobilePane === "reader"
+              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+              : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+          }`}
+        >
+          <BookOpen className="h-3.5 w-3.5" />
+          <span>
+            Chapter Reader
+            {loadedChapter ? ` (${loadedChapter.paragraphs.length})` : ""}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane("tutor")}
+          className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+            mobilePane === "tutor"
+              ? "bg-sky-700 text-white dark:bg-sky-600"
+              : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          <span>
+            Ask AI &amp; Study Kit
+            {messages.length > 0 ? ` (${messages.length})` : ""}
+          </span>
+        </button>
+      </div>
+
+      {/* Main Split-Screen Layout (bounded scroll containers so Ask Question is always pinned!) */}
+      <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-12 lg:gap-6">
         {/* Left Pane: Chapter Text Reader with Paragraph Highlighting */}
         <section
           aria-label="Chapter reader"
-          className="flex min-h-[620px] flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:col-span-7"
+          className={`${
+            mobilePane === "reader" ? "flex" : "hidden"
+          } h-[68vh] min-h-[460px] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-7 lg:flex lg:h-[calc(100vh-14.5rem)] lg:min-h-[600px] lg:max-h-[820px] dark:border-slate-800 dark:bg-slate-900`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 px-4 py-3.5 sm:px-5 sm:py-4 dark:border-slate-800">
+            <div className="min-w-0">
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Class {loadedChapter?.classNum ?? selectedClass}
                 <span className="mx-1.5" aria-hidden="true">
@@ -758,13 +991,13 @@ export function NcertWorkspace({
                   ? `${loadedChapter.paragraphs.length} paragraphs · ${loadedChapter.pageCount} pages`
                   : `${activeBook.code}${activeChapterMeta?.number}`}
               </p>
-              <h1 className="font-display mt-0.5 text-xl font-semibold text-slate-900 dark:text-slate-50">
+              <h1 className="font-display mt-0.5 truncate text-lg font-semibold text-slate-900 sm:text-xl dark:text-slate-50">
                 {loadedChapter?.chapterTitle || activeChapterMeta?.title}
               </h1>
             </div>
 
             {loadedChapter ? (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={() =>
@@ -772,7 +1005,7 @@ export function NcertWorkspace({
                   }
                   disabled={activeLineIndex === 0}
                   aria-label="Previous paragraph"
-                  className="cursor-pointer rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="cursor-pointer rounded-lg border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-50 disabled:opacity-40 sm:p-2 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <ChevronLeft className="h-4 w-4" />
                 </button>
@@ -793,20 +1026,44 @@ export function NcertWorkspace({
                     activeLineIndex >= loadedChapter.paragraphs.length - 1
                   }
                   aria-label="Next paragraph"
-                  className="cursor-pointer rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="cursor-pointer rounded-lg border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-50 disabled:opacity-40 sm:p-2 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <ChevronRight className="h-4 w-4" />
                 </button>
                 <button
                   type="button"
+                  onClick={() =>
+                    void handleSpeakText(
+                      `para-${activeLineIndex}`,
+                      currentParagraph
+                    )
+                  }
+                  disabled={!currentParagraph}
+                  title="AI Read Aloud (Gemini TTS)"
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-40 sm:px-3 sm:py-2 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  {ttsLoadingId === `para-${activeLineIndex}` ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                  ) : speakingId === `para-${activeLineIndex}` ? (
+                    <Square className="h-3 w-3 fill-rose-600 text-rose-600" />
+                  ) : (
+                    <Volume2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                  )}
+                  <span>
+                    {speakingId === `para-${activeLineIndex}` ? "Stop" : "Listen"}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     onRightTabChange("qa");
+                    setMobilePane("tutor");
                     void askTutor(
                       `Explain Paragraph #${activeLineIndex + 1} line-by-line in simple terms in ${language}:\n\n"${currentParagraph}"`,
                       "line_explain"
                     );
                   }}
-                  className="ml-1 inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 sm:px-3 sm:py-2 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
                 >
                   <Highlighter className="h-3.5 w-3.5" />
                   <span>Explain Line</span>
@@ -815,7 +1072,13 @@ export function NcertWorkspace({
             ) : null}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+          {ttsError ? (
+            <div className="border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+              {ttsError}
+            </div>
+          ) : null}
+
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6">
             {chapterError ? (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
                 <p className="font-semibold">
@@ -921,55 +1184,84 @@ export function NcertWorkspace({
           </div>
         </section>
 
-        {/* Right Pane: AI Tutor Chat + Exercise Helper + Gemini Live Voice */}
+        {/* Right Pane: AI Tutor Chat + Exercise Helper + AI Study Kit + Gemini Live Voice */}
         <aside
-          aria-label="AI Tutor and Voice Assistant"
-          className="flex min-h-[620px] flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:col-span-5"
+          aria-label="AI Tutor and Study Kit"
+          className={`${
+            mobilePane === "tutor" ? "flex" : "hidden"
+          } h-[72vh] min-h-[480px] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-5 lg:flex lg:h-[calc(100vh-14.5rem)] lg:min-h-[600px] lg:max-h-[820px] dark:border-slate-800 dark:bg-slate-900`}
         >
           {/* Mode Tabs */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5 sm:px-4 sm:py-3 dark:border-slate-800">
+            <div className="flex flex-1 items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => onRightTabChange("qa")}
-                className={`cursor-pointer whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   rightTab === "qa"
                     ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50"
                     : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
                 }`}
               >
-                Concept Q&amp;A
+                Q&amp;A
               </button>
               <button
                 type="button"
                 onClick={() => onRightTabChange("exercise")}
-                className={`cursor-pointer whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   rightTab === "exercise"
                     ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50"
                     : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
                 }`}
               >
-                Exercise Helper
+                Exercises
+              </button>
+              <button
+                type="button"
+                onClick={() => onRightTabChange("study_kit")}
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  rightTab === "study_kit"
+                    ? "bg-white text-sky-700 shadow-xs dark:bg-slate-900 dark:text-sky-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>AI Study Kit</span>
               </button>
               <button
                 type="button"
                 onClick={() => onRightTabChange("voice")}
-                className={`cursor-pointer whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   rightTab === "voice"
                     ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50"
                     : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
                 }`}
               >
-                Live Voice Tutor
+                Voice
               </button>
             </div>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
+            <span className="hidden shrink-0 text-xs text-slate-500 sm:inline dark:text-slate-400">
               {language}
             </span>
           </div>
 
-          {rightTab === "voice" ? (
-            <div className="flex flex-1 flex-col justify-between p-5">
+          {rightTab === "study_kit" ? (
+            <AiStudyKit
+              bookTitle={
+                loadedChapter
+                  ? `Class ${loadedChapter.classNum} ${loadedChapter.bookTitle}`
+                  : `Class ${selectedClass} ${activeBook.title}`
+              }
+              chapterTitle={
+                loadedChapter?.chapterTitle ||
+                activeChapterMeta?.title ||
+                "NCERT Chapter"
+              }
+              chapterText={loadedChapter?.rawText || ""}
+              language={language}
+            />
+          ) : rightTab === "voice" ? (
+            <div className="flex flex-1 flex-col justify-between overflow-y-auto p-4 sm:p-5">
               <div className="space-y-4">
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1228,27 +1520,30 @@ export function NcertWorkspace({
               </div>
             </div>
           ) : (
-            <div className="flex flex-1 flex-col justify-between">
-              <div className="flex-1 space-y-4 overflow-y-auto p-5">
+            <div className="flex min-h-0 flex-1 flex-col justify-between">
+              <div
+                ref={chatScrollRef}
+                className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5"
+              >
                 {messages.length === 0 ? (
-                  <div className="space-y-4 py-6">
+                  <div className="space-y-4 py-4 sm:py-6">
                     <div className="flex items-start gap-3">
                       <MessageSquare className="mt-0.5 h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" />
                       <div>
                         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {rightTab === "exercise"
                             ? "Step-by-Step NCERT Exercise Helper"
-                            : "Grounded Chapter Q&A"}
+                            : "Grounded Chapter Q&A + Photo Solver"}
                         </h2>
                         <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                           {rightTab === "exercise"
-                            ? "Paste any back-of-chapter NCERT question or numerical. Gemini walks you through hints, formulas, and reasoning step by step."
-                            : "Ask about definitions, diagrams, or any highlighted paragraph in your selected language."}
+                            ? "Paste any back-of-chapter NCERT question or snap a photo of a handwritten numerical. Gemini walks you through step by step."
+                            : "Ask about definitions, equations, diagrams, or upload a textbook photo to solve in your selected language."}
                         </p>
                       </div>
                     </div>
 
-                    <div className="space-y-2 pt-2">
+                    <div className="space-y-2 pt-1">
                       <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
                         Try a quick prompt:
                       </p>
@@ -1279,20 +1574,52 @@ export function NcertWorkspace({
                   messages.map((msg) => (
                     <div
                       key={msg.id}
-                      className={`rounded-xl p-4 ${
+                      className={`rounded-xl p-3.5 sm:p-4 ${
                         msg.role === "user"
-                          ? "ml-6 bg-sky-50 text-slate-900 dark:bg-sky-950/50 dark:text-slate-100"
+                          ? "ml-4 bg-sky-50 text-slate-900 sm:ml-6 dark:bg-sky-950/50 dark:text-slate-100"
                           : "border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60"
                       }`}
                     >
-                      <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                         <span className="font-semibold">
                           {msg.role === "user" ? "Student" : "NCERT Tutor"}
                         </span>
-                        {msg.usedCache ? (
-                          <span>Chapter Context Cached</span>
-                        ) : null}
+                        <div className="flex items-center gap-2">
+                          {msg.usedCache ? (
+                            <span className="hidden sm:inline">
+                              Chapter Cached
+                            </span>
+                          ) : null}
+                          {msg.role === "model" ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSpeakText(msg.id, msg.text)
+                              }
+                              title="Listen to answer (AI Audio)"
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                            >
+                              {ttsLoadingId === msg.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+                              ) : speakingId === msg.id ? (
+                                <Square className="h-2.5 w-2.5 fill-rose-600 text-rose-600" />
+                              ) : (
+                                <Volume2 className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                              )}
+                              <span>
+                                {speakingId === msg.id ? "Stop" : "Listen"}
+                              </span>
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
+                      {msg.imageDataUrl ? (
+                        <img
+                          src={msg.imageDataUrl}
+                          alt="Uploaded study question"
+                          className="mb-2 max-h-40 rounded-lg border border-slate-200 object-contain dark:border-slate-700"
+                        />
+                      ) : null}
                       {msg.role === "user" ? (
                         <p className="text-sm leading-relaxed">{msg.text}</p>
                       ) : (
@@ -1321,9 +1648,50 @@ export function NcertWorkspace({
                   e.preventDefault();
                   void askTutor(questionInput);
                 }}
-                className="border-t border-slate-200 p-4 dark:border-slate-800"
+                className="shrink-0 border-t border-slate-200 bg-white p-3 sm:p-4 dark:border-slate-800 dark:bg-slate-900"
               >
+                {attachedImage ? (
+                  <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 dark:border-sky-900 dark:bg-sky-950/40">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <img
+                        src={attachedImage.dataUrl}
+                        alt="Selected question preview"
+                        className="h-9 w-9 shrink-0 rounded object-cover"
+                      />
+                      <span className="truncate text-xs font-medium text-sky-950 dark:text-sky-200">
+                        {attachedImage.name}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachedImage(null)}
+                      aria-label="Remove attached image"
+                      className="cursor-pointer rounded p-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : null}
+
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleAttachPhoto}
+                  className="hidden"
+                />
+
                 <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={isAskingAi}
+                    title="Attach photo of question, equation, or diagram"
+                    aria-label="Attach photo of question or diagram"
+                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <Camera className="h-4 w-4" />
+                  </button>
                   <textarea
                     rows={2}
                     value={questionInput}
@@ -1335,17 +1703,21 @@ export function NcertWorkspace({
                       }
                     }}
                     placeholder={
-                      rightTab === "exercise"
-                        ? `Paste an NCERT textbook exercise question to solve in ${language}...`
-                        : `Ask any concept doubt about this chapter in ${language}...`
+                      attachedImage
+                        ? "Add an optional note or press Send to solve photo..."
+                        : rightTab === "exercise"
+                        ? `Paste an NCERT exercise question to solve in ${language}...`
+                        : `Ask any doubt about this chapter in ${language}...`
                     }
-                    className="flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-sky-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    className="min-w-0 flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-sky-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <button
                     type="submit"
-                    disabled={isAskingAi || !questionInput.trim()}
+                    disabled={
+                      isAskingAi || (!questionInput.trim() && !attachedImage)
+                    }
                     aria-label="Send question"
-                    className="inline-flex h-10 cursor-pointer items-center justify-center rounded-lg bg-sky-700 px-3.5 text-white hover:bg-sky-800 disabled:opacity-40 dark:bg-sky-600"
+                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-sky-700 px-3.5 text-white hover:bg-sky-800 disabled:opacity-40 dark:bg-sky-600"
                   >
                     <Send className="h-4 w-4" />
                   </button>

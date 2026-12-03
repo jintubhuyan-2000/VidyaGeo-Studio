@@ -16,7 +16,7 @@ export default function App() {
   );
   const [activeLineIndex, setActiveLineIndex] = useState<number>(0);
   const [ncertRightTab, setNcertRightTab] = useState<
-    "qa" | "exercise" | "voice"
+    "qa" | "exercise" | "study_kit" | "voice"
   >("qa");
   const [quizDefaultSource, setQuizDefaultSource] = useState<"ncert" | "geoai">(
     "ncert"
